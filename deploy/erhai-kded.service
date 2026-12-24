@@ -1,0 +1,13 @@
+[Unit]
+Description=OnePlus Pad 2 Pro Unified KDE Hardware Daemon (M1/M2/M5/M6)
+After=plasma-powerdevil.service pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/lxt/.local/bin/erhai-kded daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

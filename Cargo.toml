@@ -1,0 +1,19 @@
+[package]
+name = "erhai-kded"
+version = "0.1.0"
+edition = "2024"
+description = "Unified low-power Rust daemon for OnePlus Pad 2 Pro KDE Plasma hardware adapters (M1 speaker rotation, M2 ALS brightness, M5 torch, M6 charge indicator)"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util", "signal", "sync", "process"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
