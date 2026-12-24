@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{signal, SignalKind};
 use zbus::Connection;
 
 const DEFAULT_SPEAKER_CFG: &str = "/usr/share/erhai-audio/speaker-rotation/config.json";
@@ -47,9 +48,14 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let listener = UnixListener::bind(&sock)?;
     println!("[erhai-kded] listening on {:?}", sock);
 
+    let mut sigterm = signal(SignalKind::terminate())?;
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = sigterm.recv() => {
                 break;
             }
             res = listener.accept() => {
@@ -63,6 +69,8 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Ensure rear flash LEDs are switched off on logout / service stop (matches upstream destroy())
+    torch_handle.shutdown_off().await;
     let _ = fs::remove_file(&sock);
     Ok(())
 }
@@ -96,7 +104,11 @@ async fn handle_client(
         }
         ["torch", "set", val] => {
             let v = val.parse::<u32>().unwrap_or(0);
-            serde_json::to_string(&torch_handle.set(v).await).unwrap_or_default()
+            serde_json::to_string(&torch_handle.set(v, false).await).unwrap_or_default()
+        }
+        ["torch", "set-now", val] => {
+            let v = val.parse::<u32>().unwrap_or(0);
+            serde_json::to_string(&torch_handle.set(v, true).await).unwrap_or_default()
         }
         _ => "{\"error\":\"unknown command\"}".to_string(),
     };
@@ -119,11 +131,10 @@ async fn run_ctl(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Err(e) => {
-            // Fallback for torch status if daemon isn't up yet
             if args.first().map(|s| s.as_str()) == Some("torch")
                 && matches!(args.get(1).map(|s| s.as_str()), None | Some("status"))
             {
-                let st = torch::TorchStatus::from_level(torch::read_level());
+                let st = torch::read_status();
                 println!("{}", serde_json::to_string(&st)?);
                 return Ok(());
             }
@@ -134,7 +145,6 @@ async fn run_ctl(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_speaker_compat(cfg: &str) -> Result<(), Box<dyn std::error::Error>> {
     if is_kde_session() {
-        // Handled natively inside erhai-kded.service
         return Ok(());
     }
     let err = Command::new("/usr/libexec/erhai-speaker-rotation")

@@ -385,7 +385,7 @@ fn sample_once(
     show_on_battery: bool,
     chinese: bool,
     tracker: &mut ExitTracker,
-) -> ChargeSnapshot {
+) -> Option<ChargeSnapshot> {
     let root = Path::new("/sys");
     let supplies = root.join("class/power_supply");
     let source_name = if device == "piano" {
@@ -420,7 +420,7 @@ fn sample_once(
     // sysfs completely to avoid waking ADSP/PMIC GLINK.
     if !online && !show_on_battery {
         tracker.update(device, false, None, None, None, None, None);
-        return snap;
+        return Some(snap);
     }
 
     let usb_type = read_str(&source.join("usb_type"));
@@ -560,7 +560,12 @@ fn sample_once(
         None
     };
 
-    snap
+    // Atomic online consistency check (matches upstream tablet-charge-display):
+    // discard torn snapshot if cable was plugged/unplugged mid-read.
+    if read_i64(&source.join("online")).unwrap_or(-1) as i32 != online_raw {
+        return None;
+    }
+    Some(snap)
 }
 
 #[derive(Clone)]
@@ -596,10 +601,14 @@ impl ChargeHandle {
     async fn refresh_now(&self) -> ChargeSnapshot {
         let show = self.config.read().await.show_on_battery;
         let mut tr = self.tracker.lock().await;
-        let snap = sample_once(&self.device, show, self.chinese, &mut tr);
+        let maybe = sample_once(&self.device, show, self.chinese, &mut tr);
         drop(tr);
-        *self.cache.write().await = snap.clone();
-        snap
+        if let Some(snap) = maybe {
+            *self.cache.write().await = snap.clone();
+            snap
+        } else {
+            self.cache.read().await.clone()
+        }
     }
 }
 
@@ -613,7 +622,7 @@ pub fn spawn_charge(
     let chinese = is_chinese_locale();
     let cfg = load_config();
     let mut init_tracker = ExitTracker::new();
-    let init_snap = sample_once(&device, cfg.show_on_battery, chinese, &mut init_tracker);
+    let init_snap = sample_once(&device, cfg.show_on_battery, chinese, &mut init_tracker).unwrap_or_default();
 
     let handle = ChargeHandle {
         device,

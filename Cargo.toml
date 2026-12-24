@@ -1,6 +1,6 @@
 [package]
 name = "erhai-kded"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Unified low-power Rust daemon for OnePlus Pad 2 Pro KDE Plasma hardware adapters (M1 speaker rotation, M2 ALS brightness, M5 torch, M6 charge indicator)"
 
