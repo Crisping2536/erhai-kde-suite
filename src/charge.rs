@@ -581,7 +581,9 @@ pub struct ChargeHandle {
 impl ChargeHandle {
     pub async fn get(&self, force_refresh: bool) -> ChargeSnapshot {
         if force_refresh {
-            self.refresh_now().await
+            let snap = self.refresh_now().await;
+            self.refresh_notify.notify_waiters();
+            snap
         } else {
             self.cache.read().await.clone()
         }
@@ -639,12 +641,24 @@ pub fn spawn_charge(
             let pstate = *power_rx.borrow();
             let show = worker.config.read().await.show_on_battery;
 
-            // Completely pause polling when screen is off/locked/sleeping
+            // Pause polling when screen is off/locked/sleeping.
+            // When locked or sleeping, stay purely event-driven (0 Hz).
+            // When unlocked but DPMS is off, re-check DPMS every 5s because bare DPMS wake
+            // does not emit ScreenSaver/PrepareForSleep D-Bus signals.
             if pstate.should_pause() {
-                tokio::select! {
-                    _ = power_rx.changed() => {}
-                    _ = power_event.notified() => {}
-                    _ = worker.refresh_notify.notified() => {}
+                if pstate.locked || pstate.sleeping {
+                    tokio::select! {
+                        _ = power_rx.changed() => {}
+                        _ = power_event.notified() => {}
+                        _ = worker.refresh_notify.notified() => {}
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = power_rx.changed() => {}
+                        _ = power_event.notified() => {}
+                        _ = worker.refresh_notify.notified() => {}
+                    }
                 }
                 continue;
             }
@@ -665,7 +679,7 @@ pub fn spawn_charge(
                 let interval = if snap.online {
                     Duration::from_secs(2)
                 } else {
-                    Duration::from_secs(30)
+                    Duration::from_secs(5)
                 };
                 tokio::select! {
                     _ = tokio::time::sleep(interval) => {}
