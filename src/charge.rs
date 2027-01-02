@@ -380,6 +380,50 @@ fn read_wakeup_active(root: &Path, wake_name: &str) -> Option<bool> {
     None
 }
 
+fn resolve_input_metrics(
+    device: &str,
+    online: bool,
+    uv: Option<i64>,
+    ua: Option<i64>,
+    fields: &HashMap<String, String>,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    if !online {
+        return (None, None, None);
+    }
+
+    let primary_v = uv.filter(|&v| v > 0).map(|v| (v as f64) / 1e6);
+    let input_v = if device == "erhai" {
+        primary_v.or_else(|| {
+            field_i64(fields, "vbus_mv")
+                .filter(|&mv| mv > 0)
+                .map(|mv| (mv as f64) / 1000.0)
+        })
+    } else {
+        primary_v
+    };
+
+    let buck_ua = ua.filter(|&a| a >= 0);
+    let effective_ua = if device == "erhai" && field_i64(fields, "pump") == Some(1) {
+        match field_i64(fields, "pump_ibus_ma").filter(|&ma| ma > 0) {
+            Some(pump_ma) => {
+                let pump_ua = pump_ma.saturating_mul(1000);
+                Some(buck_ua.map_or(pump_ua, |b| b.max(pump_ua)))
+            }
+            None => buck_ua,
+        }
+    } else {
+        buck_ua
+    };
+
+    let input_a = effective_ua.map(|a| (a as f64) / 1e6);
+    let input_w = match (input_v, input_a) {
+        (Some(v), Some(a)) => Some((v * a * 100.0).round() / 100.0),
+        _ => None,
+    };
+
+    (input_v, input_a, input_w)
+}
+
 fn sample_once(
     device: &str,
     show_on_battery: bool,
@@ -446,12 +490,11 @@ fn sample_once(
     if online {
         let uv = read_i64(&source.join("voltage_now"));
         let ua = read_i64(&source.join("current_now"));
-        snap.input_v = uv.filter(|&v| v > 0).map(|v| (v as f64) / 1e6);
-        snap.input_a = ua.filter(|&a| a >= 0).map(|a| (a as f64) / 1e6);
-        snap.input_w = match (snap.input_v, snap.input_a) {
-            (Some(v), Some(a)) => Some((v * a * 100.0).round() / 100.0),
-            _ => None,
-        };
+        let (input_v, input_a, input_w) =
+            resolve_input_metrics(device, online, uv, ua, &fields);
+        snap.input_v = input_v;
+        snap.input_a = input_a;
+        snap.input_w = input_w;
     }
 
     let mut cells = Vec::with_capacity(cell_names.len());
@@ -692,4 +735,152 @@ pub fn spawn_charge(
     });
 
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(actual: Option<f64>, expected: f64) {
+        let val = actual.expect("expected Some(f64)");
+        assert!(
+            (val - expected).abs() < 1e-6,
+            "expected {expected}, got {val}"
+        );
+    }
+
+    #[test]
+    fn buck_normal_charging_uses_current_now() {
+        let fields = parse_contract_fields("protocol=none state=idle pump=0 pump_ibus_ma=0");
+        let (v, a, w) = resolve_input_metrics(
+            "erhai",
+            true,
+            Some(9_000_000),
+            Some(2_000_000),
+            &fields,
+        );
+        approx_eq(v, 9.0);
+        approx_eq(a, 2.0);
+        approx_eq(w, 18.0);
+    }
+
+    #[test]
+    fn buck_charging_ignores_stale_pump_ibus_when_pump_off() {
+        let fields = parse_contract_fields("protocol=none state=idle pump=0 pump_ibus_ma=4000");
+        let (v, a, w) = resolve_input_metrics(
+            "erhai",
+            true,
+            Some(9_000_000),
+            Some(1_500_000),
+            &fields,
+        );
+        approx_eq(v, 9.0);
+        approx_eq(a, 1.5);
+        approx_eq(w, 13.5);
+    }
+
+    #[test]
+    fn pps_pump_on_buck_zero_falls_back_to_pump_ibus_ma() {
+        let fields = parse_contract_fields(
+            "protocol=pps state=charging request_mv=9500 request_ma=4200 pump=1 pump_ibus_ma=4200",
+        );
+        let (v, a, w) = resolve_input_metrics(
+            "erhai",
+            true,
+            Some(9_500_000),
+            Some(0),
+            &fields,
+        );
+        approx_eq(v, 9.5);
+        approx_eq(a, 4.2);
+        approx_eq(w, 39.9);
+    }
+
+    #[test]
+    fn supervooc_pump_on_negative_ibus_falls_back_to_buck() {
+        let fields = parse_contract_fields(
+            "protocol=supervooc state=charging pump=1 pump_ibus_ma=-1 vbus_mv=10500",
+        );
+        let (v, a, w) = resolve_input_metrics(
+            "erhai",
+            true,
+            Some(10_500_000),
+            Some(0),
+            &fields,
+        );
+        approx_eq(v, 10.5);
+        approx_eq(a, 0.0);
+        approx_eq(w, 0.0);
+    }
+
+    #[test]
+    fn supervooc_vbus_mv_fallback_when_voltage_now_zero_or_missing() {
+        let fields = parse_contract_fields(
+            "protocol=supervooc state=charging pump=1 pump_ibus_ma=5500 vbus_mv=10200",
+        );
+        let (v1, a1, w1) = resolve_input_metrics("erhai", true, Some(0), Some(0), &fields);
+        approx_eq(v1, 10.2);
+        approx_eq(a1, 5.5);
+        approx_eq(w1, 56.1);
+
+        let (v2, a2, w2) = resolve_input_metrics("erhai", true, None, None, &fields);
+        approx_eq(v2, 10.2);
+        approx_eq(a2, 5.5);
+        approx_eq(w2, 56.1);
+    }
+
+    #[test]
+    fn future_kernel_aggregated_current_does_not_double_count() {
+        let fields = parse_contract_fields(
+            "protocol=pps state=charging pump=1 pump_ibus_ma=4200",
+        );
+        let (v, a, w) = resolve_input_metrics(
+            "erhai",
+            true,
+            Some(9_000_000),
+            Some(4_350_000),
+            &fields,
+        );
+        approx_eq(v, 9.0);
+        approx_eq(a, 4.35);
+        approx_eq(w, 39.15);
+    }
+
+    #[test]
+    fn unplugged_returns_none_even_with_stale_fields() {
+        let fields = parse_contract_fields(
+            "protocol=pps state=charging pump=1 pump_ibus_ma=3000 vbus_mv=9000",
+        );
+        let (v, a, w) = resolve_input_metrics(
+            "erhai",
+            false,
+            Some(5_000_000),
+            Some(500_000),
+            &fields,
+        );
+        assert!(v.is_none());
+        assert!(a.is_none());
+        assert!(w.is_none());
+    }
+
+    #[test]
+    fn non_erhai_device_does_not_apply_erhai_pump_fallback() {
+        let fields = parse_contract_fields("pump=1 pump_ibus_ma=4200 vbus_mv=9000");
+        let (v, a, w) = resolve_input_metrics(
+            "piano",
+            true,
+            Some(9_000_000),
+            Some(0),
+            &fields,
+        );
+        approx_eq(v, 9.0);
+        approx_eq(a, 0.0);
+        approx_eq(w, 0.0);
+
+        let (v_missing, a_missing, w_missing) =
+            resolve_input_metrics("piano", true, None, Some(1_000_000), &fields);
+        assert!(v_missing.is_none());
+        approx_eq(a_missing, 1.0);
+        assert!(w_missing.is_none());
+    }
 }
